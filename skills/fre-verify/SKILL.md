@@ -20,9 +20,11 @@ Verify an implementation against its change artifacts. No external binaries.
 
 ### 1. Load change artifacts
 
-Read under `aspec/changes/<name>/`: `tasks.md` (required), plus `proposal.md`, `design.md`, `specs/` when present.
+Read under `aspec/changes/<name>/`: `tasks.md` (required), plus `proposal.md` and `specs/` when present. A legacy `design.md` is optional background, never required.
 
 ### 2. Completeness
+
+**Boundary:** completeness is measured against `tasks.md` and `specs/`. A `design.md` from an earlier version is legacy and optional; its absence is never a gap and never blocks completion.
 
 **Tasks:** parse checkboxes (`- [ ]` incomplete vs `- [x]` complete) and count. Each incomplete → CRITICAL: "Complete task: `<description>`" or "Mark as done if already implemented".
 
@@ -42,24 +44,20 @@ A non-canonical spec cannot be matched for coverage or merged reliably, so repor
 
 ### 4. Coherence
 
-**Design:** if `design.md` exists, extract key decisions ("Decision:", "Approach:", "Architecture:") and verify adherence. Contradiction → WARNING: "Design decision not followed: `<decision>`" + "Update implementation or revise design.md". If absent, note "No design.md to verify against".
+**Legacy design (optional):** a `design.md` is legacy and optional; it is never a required dimension. If one exists, extract key decisions ("Decision:", "Approach:", "Architecture:") and verify adherence. Contradiction → WARNING: "Design decision not followed: `<decision>`" + "Update implementation or revise `proposal.md ## Decisiones`". If absent, that is the expected state for a new change and is not reported as a gap.
 
 **Patterns:** review new code against project patterns (naming, dirs, style). Significant deviation → SUGGESTION: "Code pattern deviation: `<details>`" + "Consider following project pattern: `<example>`".
 
-### 5. Capture findings into persistent memory
+### 5. Capture durable findings into persistent memory
 
-For every WARNING/CRITICAL revealing an architectural decision, standing rule, or reusable lesson:
+Verify is not a second promotion point. **Do not promote the change's `## Decisiones`**: the archive gate owns that and will promote the approved blocks when the change is archived. The shape of `## Decisiones` is defined in `agents/spec-writer.md`; reference it, do not restate it here.
 
-- Standing rules/constraints/conventions → `recordRule`:
-  ```
-  recordRule({ memory_key: "<kebab-topic>", content: "<the rule>", justification: "<evidence>" })
-  ```
-- Design decisions/trade-offs and why → `recordDecision`:
-  ```
-  recordDecision({ memory_key: "<kebab-topic>", content: "<the decision>", justification: "<reason>" })
-  ```
+Only record a durable finding that is **not** a decision of this change and that survives the change — a standing rule, a constraint, or a reusable lesson revealed by a WARNING/CRITICAL:
 
-Record only what saves future investigation, not the outcome. If nothing meets the bar, record nothing and say so.
+- Standing rules/constraints/conventions → `recordRule` with a `refs:` block.
+- Durable, non-decision lessons → `recordDecision` with a `refs:` block.
+
+Every write carries a normalized `refs:` block; the engine rejects a capture write without it. A `decision` requires at least one `spec:` or `change:` ref; a `rule` requires at least one `path:`, `spec:` or `change:` ref. Record only what saves future investigation, never workflow meta and never the outcome of the verification itself. If nothing meets the bar, record nothing and say so.
 
 ### 6. Verification Report
 
@@ -77,10 +75,10 @@ Record only what saves future investigation, not the outcome. If nothing meets t
 **Issues by priority**, each with a specific recommendation:
 
 1. **CRITICAL** (block archive): incomplete tasks, missing requirement implementations.
-2. **WARNING** (should fix): spec/design divergences, missing scenario coverage.
+2. **WARNING** (should fix): spec divergences, missing scenario coverage, and legacy design contradictions when a legacy `design.md` is present.
 3. **SUGGESTION** (nice to fix): pattern inconsistencies, minor improvements.
 
-**Assessment:** CRITICAL → "X critical issue(s) found. Fix before archiving."; warnings only → "No critical issues. Y warning(s) to consider. Ready for archive (with noted improvements)."; clean → "All checks passed. Ready for archive." Note memories recorded in step 5 (or "No findings recorded").
+**Assessment:** CRITICAL → "X critical issue(s) found. Fix before archiving."; warnings only → "No critical issues. Y warning(s) to consider. Ready for archive (with noted improvements)."; clean → "All checks passed. Ready for archive." Note memories recorded in step 6 (or "No findings recorded").
 
 ## Heuristics
 
@@ -92,13 +90,14 @@ Record only what saves future investigation, not the outcome. If nothing meets t
 
 ## Graceful Degradation
 
-- Only `tasks.md` → task completion, skip spec/design.
-- Tasks + specs → completeness + correctness, skip design.
-- Full artifacts → all three dimensions.
+- Only `tasks.md` → task completion; note that no delta specs exist.
+- Tasks + specs → completeness + correctness; a legacy `design.md` is optional and never a required dimension.
+- Full artifacts → all three dimensions; a legacy `design.md`, when present, is read opportunistically and never required.
 - Always note skipped checks and why.
 
 ## Guardrails
 
 - Reference code as `file.ts:123`.
 - No vague suggestions ("consider reviewing") — every issue needs a specific recommendation.
+- Never promote `## Decisiones` from verify; that is the archive's promotion gate.
 - `recordRule`/`recordDecision` accept only `memory_key`, `content`, `justification`, `scope`. Never send `source`, `confidence`, `status` or `id` — the runtime manages those.

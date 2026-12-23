@@ -1402,8 +1402,7 @@ describe('CLI init + templates y working-context (v0.6.18 / issues #15 y #10)', 
       assert.equal(r.status, 0)
       const wc = readFileSync(join(dir, '.ancleto-fre', 'working-context.md'), 'utf8')
       assert.match(wc, /<ProjectMemoryRules>/)
-      assert.match(wc, /regla-de-prueba/)
-      assert.match(wc, /Siempre validar la entrada/)
+      assert.match(wc, /- \[regla-de-prueba\]/)
     })
   })
 

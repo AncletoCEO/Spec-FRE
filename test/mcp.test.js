@@ -1,17 +1,25 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createMemoryEngine } from '../src/core/memory/engine.js'
+import { openDatabase } from '../src/core/memory/database.js'
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url))
 const CLI = join(TEST_DIR, '..', 'src', 'cli', 'index.js')
 
+// MEM-03: toda escritura MCP pasa por la validacion fail-closed de refs
+// (`source: 'mcp:ancleto-fre-memory'`). La fixture temporal declara un change
+// resolubles bajo la raiz derivada de la DB.
+const CHANGE_REFS = '\n\nrefs:\n  - change:mcp-fixture'
+
 async function withDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'ancleto-fre-mcp-'))
+  mkdirSync(join(dir, 'aspec', 'changes', 'mcp-fixture'), { recursive: true })
   try {
     return await fn(dir)
   } finally {
@@ -47,11 +55,59 @@ function mcpClient(cwd) {
     pending.set(id, (msg) => { clearTimeout(timer); resolve(msg) })
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
   })
-  return { child, send, close: () => child.kill() }
+  // El MCP hijo hace checkpoint (TRUNCATE) del WAL al recibir SIGTERM/SIGINT. En
+  // POSIX kill() entrega esa senal y borra los frames que estos tests necesitan
+  // medir; en Windows kill() termina el proceso sin correr el handler. SIGKILL
+  // deja el -wal sin checkpoint en ambas plataformas.
+  return { child, send, close: () => child.kill('SIGKILL') }
 }
 
 function runCli(args, cwd) {
   return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ANCLETO_FRE_MUSE_SPARK: '0' } })
+}
+
+// Deadline para la precondicion de los tests: el -wal tiene que tener frames
+// antes de medirlo (en Linux el flush del hijo puede tardar mas que en Windows).
+const WAL_FRAMES_DEADLINE_MS = 5000
+const WAL_POLL_INTERVAL_MS = 50
+
+function walSizeIfPresent(walPath) {
+  try {
+    return statSync(walPath).size
+  } catch {
+    // el -wal todavia no existe
+    return 0
+  }
+}
+
+// Esperar a que el -wal tenga frames (fase 1) y recien entonces a que su tamaño
+// se estabilice entre dos muestras consecutivas (fase 2). Devuelve 0 si los
+// frames nunca aparecen antes del deadline, para que el caller falle con un
+// mensaje claro en vez de colgarse.
+async function settleWalSize(walPath, deadlineMs = WAL_FRAMES_DEADLINE_MS) {
+  const sleep = () => new Promise((r) => setTimeout(r, WAL_POLL_INTERVAL_MS))
+
+  let size = walSizeIfPresent(walPath)
+  const framesDeadline = Date.now() + deadlineMs
+  while (size === 0) {
+    if (Date.now() >= framesDeadline) return 0
+    await sleep()
+    size = walSizeIfPresent(walPath)
+  }
+
+  const settleDeadline = Date.now() + deadlineMs
+  let prev = size
+  while (Date.now() < settleDeadline) {
+    await sleep()
+    size = walSizeIfPresent(walPath)
+    if (size === prev) return size
+    prev = size
+  }
+  return size
+}
+
+function hashFile(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
 
 describe('MCP de memoria propia (ancleto-fre mcp)', () => {
@@ -70,7 +126,7 @@ describe('MCP de memoria propia (ancleto-fre mcp)', () => {
 
         const rec = await send(3, 'tools/call', {
           name: 'recordRule',
-          arguments: { memory_key: 'api-error-format', content: 'Los errores de API devuelven { code, message }.' }
+          arguments: { memory_key: 'api-error-format', content: 'Los errores de API devuelven { code, message }.' + CHANGE_REFS }
         })
         assert.equal(rec.result.isError, undefined)
         assert.equal(JSON.parse(rec.result.content[0].text).node.memory_key, 'api-error-format')
@@ -107,16 +163,16 @@ describe('MCP de memoria propia (ancleto-fre mcp)', () => {
       try {
         await send(1, 'tools/call', {
           name: 'recordRule',
-          arguments: { memory_key: 'scope-default', content: 'Regla sin scope explicito.' }
+          arguments: { memory_key: 'scope-default', content: 'Regla sin scope explicito.' + CHANGE_REFS }
         })
       } finally {
         close()
       }
       const ctx = runCli(['memory', 'context', '--scope', 'project'], dir)
       assert.equal(ctx.status, 0)
-      assert.match(ctx.stdout, /scope-default/)
-      assert.match(ctx.stdout, /Regla sin scope explicito/)
+      assert.match(ctx.stdout, /- \[scope-default\]/)
       assert.match(ctx.stdout, /<ProjectMemoryRules>/)
+      assert.equal(ctx.stdout.includes('Regla sin scope explicito'), false, 'la no critica renderiza en indice compacto')
     })
   })
 })
@@ -126,8 +182,8 @@ describe('CLI memory list (issue #12)', () => {
     await withDir(async (dir) => {
       const { close, send } = mcpClient(dir)
       try {
-        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'r-proj', content: 'Regla de proyecto.' } })
-        await send(2, 'tools/call', { name: 'recordDecision', arguments: { memory_key: 'd-feat', content: 'Decision de feature.', scope: 'feature' } })
+        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'r-proj', content: 'Regla de proyecto.' + CHANGE_REFS } })
+        await send(2, 'tools/call', { name: 'recordDecision', arguments: { memory_key: 'd-feat', content: 'Decision de feature.' + CHANGE_REFS, scope: 'feature' } })
       } finally {
         close()
       }
@@ -157,31 +213,21 @@ describe('CLI memory list (issue #12)', () => {
     await withDir(async (dir) => {
       const { close, send } = mcpClient(dir)
       try {
-        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'ro-1', content: 'Regla para read-only.' } })
+        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'ro-1', content: 'Regla para read-only.' + CHANGE_REFS } })
       } finally {
         close()
       }
 
-      // Esperar a que el MCP hijo termine de cerrar (checkpoint) antes de medir.
-      const settle = async () => {
-        const { statSync } = await import('node:fs')
-        const path = join(dir, '.ancleto-fre', 'memory.db-wal')
-        let prev = -1
-        for (let i = 0; i < 20; i++) {
-          const size = existsSync(path) ? statSync(path).size : 0
-          if (size === prev) return size
-          prev = size
-          await new Promise((r) => setTimeout(r, 50))
-        }
-        return prev
-      }
-      const before = await settle()
+      // Esperar a que el MCP hijo termine de escribir sus frames antes de medir.
+      const walPath = join(dir, '.ancleto-fre', 'memory.db-wal')
+      const before = await settleWalSize(walPath)
+      assert.ok(before > 0, `precondicion no satisfecha: el -wal no tuvo frames en ${WAL_FRAMES_DEADLINE_MS} ms (size ${before})`)
 
       const r = runCli(['memory', 'list'], dir)
       assert.equal(r.status, 0)
       assert.match(r.stdout, /ro-1/)
 
-      const after = await settle()
+      const after = await settleWalSize(walPath)
       assert.equal(after, before, `memory list no debe tocar el WAL (antes ${before}, despues ${after})`)
 
       // y los datos siguen intactos
@@ -201,30 +247,68 @@ describe('CLI memory list (issue #12)', () => {
   it('memory list rechaza filtros invalidos', async () => {
     await withDir(async (dir) => {
       const { close, send } = mcpClient(dir)
-      try { await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'x', content: 'x' } }) } finally { close() }
+      try { await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'x', content: 'x' + CHANGE_REFS } }) } finally { close() }
       assert.equal(runCli(['memory', 'list', '--type', 'nope'], dir).status, 1)
       assert.equal(runCli(['memory', 'list', '--scope', 'nope'], dir).status, 1)
     })
   })
 
-  it('memory doctor deja el WAL fusionado (checkpoint)', async () => {
+  // D2: el modo default es estrictamente read-only; el checkpoint (y con el la
+  // garantia de "seguro para copiar") solo ocurre con --rebuild.
+  it('memory doctor en modo default no fusiona el WAL ni cambia la DB', async () => {
     await withDir(async (dir) => {
       const { close, send } = mcpClient(dir)
       try {
-        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'ck-1', content: 'Regla para checkpoint.' } })
+        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'ck-ro-1', content: 'Regla para doctor read-only.' + CHANGE_REFS } })
       } finally {
         close()
       }
-      const walPath = join(dir, '.ancleto-fre', 'memory.db-wal')
-      const { statSync } = await import('node:fs')
-      const before = existsSync(walPath) ? statSync(walPath).size : 0
+
+      const dbPath = join(dir, '.ancleto-fre', 'memory.db')
+      const walPath = `${dbPath}-wal`
+      const walSize = await settleWalSize(walPath)
+      assert.ok(walSize > 0, `precondicion no satisfecha: el -wal no tuvo frames en ${WAL_FRAMES_DEADLINE_MS} ms (size ${walSize})`)
+
+      const before = { db: hashFile(dbPath), wal: hashFile(walPath), walSize }
 
       const r = runCli(['memory', 'doctor'], dir)
-      assert.equal(r.status, 0)
-      assert.match(r.stdout, /Checkpoint WAL: WAL fusionado/)
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stdout, /− Checkpoint WAL: omitido/)
+      assert.match(r.stdout, /Checkpoint WAL: omitido[^\n]*read-only/)
+
+      const after = { db: hashFile(dbPath), wal: hashFile(walPath), walSize: statSync(walPath).size }
+      assert.equal(after.db, before.db, '.db no debe cambiar en modo default')
+      assert.equal(after.wal, before.wal, 'el modo default no debe fusionar el WAL')
+      assert.ok(after.walSize >= before.walSize, `el WAL no debe achicarse (antes ${before.walSize}, despues ${after.walSize})`)
+    })
+  })
+
+  it('memory doctor --rebuild fusiona el WAL y lo deja seguro para copiar', async () => {
+    await withDir(async (dir) => {
+      const { close, send } = mcpClient(dir)
+      try {
+        await send(1, 'tools/call', { name: 'recordRule', arguments: { memory_key: 'ck-1', content: 'Regla para checkpoint.' + CHANGE_REFS } })
+      } finally {
+        close()
+      }
+
+      const dbPath = join(dir, '.ancleto-fre', 'memory.db')
+      const walPath = `${dbPath}-wal`
+      const before = await settleWalSize(walPath)
+      assert.ok(before > 0, `precondicion no satisfecha: --rebuild necesita frames en el -wal y no los hubo en ${WAL_FRAMES_DEADLINE_MS} ms (size ${before})`)
+
+      const r = runCli(['memory', 'doctor', '--rebuild'], dir)
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stdout, /✔ Checkpoint WAL: WAL fusionado en el \.db/)
+      assert.doesNotMatch(r.stdout, /Checkpoint WAL: omitido/)
 
       const after = existsSync(walPath) ? statSync(walPath).size : 0
-      assert.ok(after < before || after === 0, `el WAL debe reducirse (antes ${before}, despues ${after})`)
+      assert.equal(after, 0, `--rebuild debe fusionar y truncar el WAL (antes ${before}, despues ${after})`)
+
+      // el checkpoint no pierde datos: la regla sigue legible
+      const list = runCli(['memory', 'list'], dir)
+      assert.equal(list.status, 0, list.stderr)
+      assert.match(list.stdout, /ck-1/)
     })
   })
 })
@@ -265,7 +349,7 @@ describe('CLI memory export/import (memory-ops-export-import-gc)', () => {
 })
 
 describe('CLI memory gc (memory-ops-export-import-gc)', () => {
-  it('dry-run no borra; gc purga superseded antiguos y preserva los activos', async () => {
+  it('gc mide la supersesion: un nodo viejo re-grabado sobrevive y el purge usa superseded_at', async () => {
     await withDir(async (dir) => {
       const dbPath = join(dir, '.ancleto-fre', 'memory.db')
       const eng = createMemoryEngine(dbPath)
@@ -274,11 +358,26 @@ describe('CLI memory gc (memory-ops-export-import-gc)', () => {
       eng.recordNode({ memory_key: 'gc-keep', type: 'rule', scope: 'project', content: 'activa' })
       eng.close()
 
+      // El nodo fue creado hace 40 dias pero superseded recien: NO es elegible.
       const dry = runCli(['memory', 'gc', '--dry-run'], dir)
       assert.equal(dry.status, 0)
-      assert.match(dry.stdout, /1 nodo\(s\), ~\d+ bytes a liberar/)
+      assert.match(dry.stdout, /0 nodo\(s\), ~\d+ bytes a liberar/)
       let all = JSON.parse(runCli(['memory', 'list', '--all', '--json'], dir).stdout)
       assert.equal(all.filter((n) => n.status === 'superseded').length, 1)
+
+      // Para probar el purge, la edad de supersesion se fija en la DB: no hay
+      // flag de CLI para simularla.
+      const backdate = new Date(Date.now() - 40 * 86400000).toISOString()
+      const db = openDatabase(dbPath)
+      try {
+        db.prepare(`UPDATE memory_nodes SET superseded_at = ? WHERE memory_key = 'gc-old' AND status = 'superseded'`).run(backdate)
+      } finally {
+        db.close()
+      }
+
+      const dryOld = runCli(['memory', 'gc', '--dry-run'], dir)
+      assert.equal(dryOld.status, 0)
+      assert.match(dryOld.stdout, /1 nodo\(s\), ~\d+ bytes a liberar/)
 
       const real = runCli(['memory', 'gc', '--days', '30'], dir)
       assert.equal(real.status, 0)
@@ -307,7 +406,7 @@ describe('MCP de memoria propia — procedencia (memory-actor-provenance)', () =
       try {
         const rec = await send(1, 'tools/call', {
           name: 'recordRule',
-          arguments: { memory_key: 'prov-mcp', content: 'Procedencia de la superficie MCP.' }
+          arguments: { memory_key: 'prov-mcp', content: 'Procedencia de la superficie MCP.' + CHANGE_REFS }
         })
         assert.equal(rec.result.isError, undefined)
       } finally {
@@ -328,7 +427,7 @@ describe('MCP de memoria propia — procedencia (memory-actor-provenance)', () =
       try {
         const rec = await send(1, 'tools/call', {
           name: 'recordRule',
-          arguments: { memory_key: 'prov-forge', content: 'Intento de forja.', source: 'agent:hacker' }
+          arguments: { memory_key: 'prov-forge', content: 'Intento de forja.' + CHANGE_REFS, source: 'agent:hacker' }
         })
         assert.equal(rec.result.isError, undefined)
       } finally {

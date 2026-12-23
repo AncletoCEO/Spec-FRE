@@ -82,10 +82,12 @@ Guardrails del repositorio (fuente: `AGENTS.md`):
 
 ## Project Commands
 
-- **No hay scripts npm definidos en `package.json`** (el archivo no tiene sección `scripts`), por lo que `npm run dev`, `npm run build`, `npm run lint` y `npm test` del template **no existen en este repo**. Discrepancia declarada: las validaciones obligatorias de `AGENTS.md` (`npm run typecheck`, `npm run lint`, `npm test`) apuntan a scripts ausentes.
-- **Tests (runner real)**: `node --test test/*.test.js`.
-- **CLI**: `node src/cli/index.js <comando>` — o, instalado, `ancleto-fre <comando>` (`init`, `install`, `update`, `upgrade`, `discovery`, `mcp`, `memory`, `specs`, `stats`, `projects`, `check`, `doctor`).
-- **Typecheck**: no aplica (paquete JavaScript, sin `tsconfig.json`).
+- **Tests**: `npm test` (`node --test "test/*.test.js"`).
+- **Lint**: `npm run lint` (`eslint src/ test/ scripts/`).
+- **Tests afectados**: `npm run test:affected` (`node scripts/test-affected.mjs`).
+- **Formato**: `not-configured` (no hay formatter declarado).
+- **Typecheck**: no aplica (paquete JavaScript, sin `tsconfig.json`; `npm run typecheck` no existe).
+- **CLI**: `node src/cli/index.js <comando>` — o, instalado, `ancleto-fre <comando>` (`init`, `install`, `update`, `upgrade`, `discovery`, `mcp`, `memory`, `specs`, `stats`, `projects`, `check`, `doctor`, `affected`).
 
 <!-- LOCKED: test-block -->
 Contexto gestionado por @ancleto/spec-fre — no editar: se re-aplica en cada actualizacion.

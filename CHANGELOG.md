@@ -2,6 +2,37 @@
 
 Todas las versiones notables de `@ancleto/spec-fre`.
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- **Port selectivo del upstream ancleto/spec (v0.14–v0.46)**: olas de frescura del discovery,
+  endurecimiento y operaciones de memoria, `specs merge` + archive por merge, decisiones en
+  `proposal ## Decisiones` con promoción al archivar, y contratos de agentes/entorno.
+- **Discovery**: semántica por segmentos de `discovery.exclude` (fix `**/*.test.*`), cache de
+  `RegExp`, frescura que ignora rutas efímeras/derivadas y bumps de versión, `seedMapPresent` en
+  todos los estados; `--help` sin efecto en subcomandos que mutan estado.
+- **Memoria**: refs normalizadas/validadas/resueltas, rechazo de secretos, `recordNode` idempotente,
+  recall BM25-first task-aware (preview/`expand`/`keys`/`required`), conjunto crítico
+  `memory.criticalKeys`, presupuesto `ANCLETO_FRE_WORKING_CONTEXT_TOKENS`/`memory.maxTokens`
+  (default 4000), serialización de escritores (`MEMORY_DB_BUSY`), working-context compacto/frescura.
+- **Memory ops**: `snapshot`, `merge`, `consolidate` con puerta de criticidad, `curate`, `repair refs`,
+  `status`, `import --dry-run/--json`, `doctor` read-only con `--rebuild`, superficies read-only,
+  `gc` por `superseded_at`, `memory search/record`.
+- **Ciclo SDD**: `ancleto-fre specs merge --change <slug>` determinístico con bootstrap `ADDED`-only,
+  archive/bulk-archive ruteados por merge con promoción de decisiones antes del move, conformidad
+  sin delta, retiro de `design.md`/`context.md` del flujo nuevo.
+- **Agentes/entorno**: ownership de commit/merge/push, intake de sesión, validaciones declarativas
+  en `PRODUCT.md ## Project Commands`, `affected-set` + `scripts/test-affected.mjs`, `change diff`
+  del tester, evidencia `file:line` del documenter, `.ancleto-fre/machine-env.md` no versionado.
+- **Tests**: portadas y adaptadas las suites de discovery, memoria, specs-merge, machine-env,
+  affected-set/test-selection, curaduría, status, repair-refs y readonly surfaces.
+
+### Not changed
+
+- Sin tiers, catálogo de modelos ni Azure DevOps (removidos por el fork); Playwright/`fre-test`,
+  guard/plugin OpenCode y el juez externo quedan diferidos fuera de este port.
+
 ## [0.1.2] - 2026-10-15
 
 ### Changed

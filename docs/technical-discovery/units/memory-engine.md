@@ -16,15 +16,21 @@ al IDE como tools MCP.
 
 ## Componentes
 
-- `database.js`: abre `.ancleto-fre/memory.db`, PRAGMAs (WAL, foreign_keys), y **migraciones**
-  (`memory_nodes` + `memory_fts`; `findings` + `findings_fts` con `content_rowid='id'` y triggers).
-- `engine.js`: `buildWorkingContext`, `searchMemory` (BM25 con fallback OR-prefijo), supersesión
-  atómica por `memory_key`, `exportActive`/`importNodes`/`gcSuperseded`; y el bloque de **findings**
-  (`recordFinding`, `searchFindings`, `markStaleFindings`, `promoteFinding`).
+- `database.js`: abre `.ancleto-fre/memory.db`, PRAGMAs (WAL, foreign_keys), **migraciones**
+  (`memory_nodes` + `superseded_at` + `memory_fts`; `findings` + `findings_fts` con `content_rowid='id'` y triggers),
+  y `runImmediateTransaction`/`runReadTransaction` con retry acotado (`MEMORY_DB_BUSY`).
+- `engine.js`: `buildWorkingContext` (orden determinístico, críticas, presupuesto configurable),
+  `searchMemory` BM25-first task-aware (preview/`expand`/`keys`/`required`), refs normalizadas/validadas/resueltas,
+  idempotencia de `recordNode`, supersesión atómica por `memory_key`, `exportActive`/`importNodes`/`classifyImport`/
+  `gcSuperseded`/`merge`/`consolidate`/`repairRefs`; y el bloque de **findings** (`recordFinding`,
+  `searchFindings`, `markStaleFindings`, `promoteFinding`).
 - `tools.js` + `mcp-server.js`: MCP `ancleto-fre-memory` con `searchMemory`, `recordRule`, `recordDecision`.
-- `working-context.js`: render/persistencia de `.ancleto-fre/working-context.md`; refresco en
-  escrituras que lo alteran.
-- `doctor.js`: integridad, reconstrucción FTS5 y merge del WAL.
+- `working-context.js`: render compartido (día-cero/día-con-reglas), presupuesto `ANCLETO_FRE_WORKING_CONTEXT_TOKENS`
+  → `memory.maxTokens` → 4000, claves críticas y detección de staleness de `.ancleto-fre/working-context.md`.
+- `doctor.js`: **read-only por defecto** (5 checks, incluido `Refs de nodos activos`); `--rebuild` es la única vía de escritura.
+- `snapshot.js` (`VACUUM INTO` con historial), `status.js` (gap de memoria tras clone), `curation.js` (curaduría read-only).
+- `src/cli/commands/memory.js`: subcomandos `context|list|doctor|export|import|gc|snapshot|merge|consolidate|curate|repair|status|search|record`.
+- Las tablas de `evidence-memory` (`findings`/`findings_fts`) se preservan; el MCP `ancleto-fre-memory` no expone `source`.
 
 ## Reglas y distinciones
 
@@ -38,4 +44,4 @@ al IDE como tools MCP.
 
 ## Paths clave
 
-`src/core/memory/database.js`, `engine.js`, `tools.js`, `mcp-server.js`, `working-context.js`, `doctor.js`.
+`src/core/memory/database.js`, `engine.js`, `tools.js`, `mcp-server.js`, `working-context.js`, `doctor.js`, `snapshot.js`, `status.js`, `curation.js`, `src/cli/commands/memory.js`.

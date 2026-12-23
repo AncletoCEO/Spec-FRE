@@ -1,22 +1,27 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs'
-import { cp, mkdir, access, writeFile, readFile, readdir, mkdtemp, rm } from 'node:fs/promises'
+import { cp, mkdir, access, writeFile, readFile, readdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { join, dirname, resolve, basename, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
-import { createMemoryEngine, createReadonlyMemoryEngine, defaultMemoryDbPath } from '../core/memory/engine.js'
+import { createMemoryEngine, defaultMemoryDbPath } from '../core/memory/engine.js'
 import { adaptFrontmatter, parseFrontmatter } from '../core/adapters/frontmatter.js'
 import { writeWorkingContext } from '../core/memory/working-context.js'
-import { memoryDoctor } from '../core/memory/doctor.js'
+import { escapeRe } from '../core/discovery-glob.js'
+import { mergeSpecText, createCanonicalSpecText } from '../core/specs-merge.js'
+import { discovery as discoveryCommand } from './commands/discovery.js'
+import { memoryCmd as memoryCommand, MEMORY_USAGE } from './commands/memory.js'
+import { flagValue } from './lib/flags.js'
+import { materializeMachineEnv, checkMachineEnvTracked } from '../core/machine-env.js'
+import { computeAffectedSet } from '../core/affected-set.js'
+import { planTestSelection } from '../core/test-selection.js'
 import { serveMemoryMcp } from '../core/memory/mcp-server.js'
 import { inspectTarget } from '../fre/re-inventory.js'
 import { serveReMcp } from '../fre/mcp-re-server.js'
 import { route, OBJECTIVE_CAPABILITIES } from '../fre/router.js'
-import { writeDiscoveryMap } from '../core/discovery.js'
 import { showBanner, selectOption, selectMultiple, stopBanner } from './ui.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -1416,6 +1421,7 @@ async function install(args) {
     await scaffoldAspec(projectDir)
     if (profile === 'test') await scaffoldTestspec(projectDir)
     await refreshWorkingContext(projectDir)
+    await refreshMachineEnv(projectDir)
     const written = await installAgentAssets(projectDir, agent)
     if (profile === 'test') await installProfileOverlay(projectDir, agent)
     await writeManifest(projectDir, {
@@ -1474,6 +1480,7 @@ async function upgradeCmd(args) {
   const written = await installAgentAssets(projectDir, agent)
   if (profile === 'test') await installProfileOverlay(projectDir, agent)
   const wentContext = await refreshWorkingContext(projectDir)
+    await refreshMachineEnv(projectDir)
   const manifest = await writeManifest(projectDir, {
     agent,
     profile,
@@ -1555,6 +1562,7 @@ async function initProject(args) {
   await applyModels(join(projectDir, '.opencode', 'agents'))
   await scaffoldAspec(projectDir)
   await refreshWorkingContext(projectDir)
+    await refreshMachineEnv(projectDir)
   await registerProject(projectDir, { agent })
   // D7: init configura el MCP del host igual que install (mismo dueno, sin rama
   // especial por host); --no-mcp conserva el escape.
@@ -1564,332 +1572,15 @@ async function initProject(args) {
   console.log(`ancleto-fre: .ancleto-fre.rc actualizado en ${projectDir} (v${manifest.version}) (Agente: ${agent}) (Idioma: ${language})`)
 }
 
-const DEFAULT_IGNORES = ['node_modules', '.git', 'dist']
-const EXPECTED_DOCS = ['index.md', 'overview.md', 'setup.md', 'inventory.md', 'integrations.md', 'decisions.md', 'unknowns.md', 'units/_map.md']
-
-async function loadDiscoveryConfig() {
-  const rc = join(process.cwd(), '.ancleto-fre.rc')
-  const defaults = { outputDir: 'docs/technical-discovery', exclude: [] }
-  if (!(await exists(rc))) return defaults
+async function refreshMachineEnv(projectDir) {
+  let result
   try {
-    const cfg = JSON.parse((await readFile(rc, 'utf8')).replace(/^\uFEFF/, ''))
-    const d = cfg.discovery || {}
-    return {
-      outputDir: d.outputDir || defaults.outputDir,
-      exclude: Array.isArray(d.exclude) ? d.exclude : []
-    }
-  } catch {
-    return defaults
+    result = materializeMachineEnv(projectDir)
+  } catch (error) {
+    result = { written: false, ignored: false, updated: false, warnings: [`no se pudo generar .ancleto-fre/machine-env.md: ${error.message}`] }
   }
-}
-
-function escapeRe(s) {
-  return s.replace(/[.+^${}()|[\]\\]/g, '\\$&')
-}
-
-function matchesGlob(rel, glob) {
-  if (glob.includes('**')) {
-    return new RegExp('^' + glob.split('**').map(escapeRe).join('.*') + '$').test(rel)
-  }
-  return new RegExp('^' + glob.split('*').map(escapeRe).join('[^/]*') + '(/|$)').test(rel)
-}
-
-function isIgnored(rel, exclude) {
-  if (rel.split('/').some((seg) => DEFAULT_IGNORES.includes(seg))) return true
-  return exclude.some((g) => matchesGlob(rel, g))
-}
-
-async function walk(dir, rel, exclude, out, outputDir) {
-  const entries = await readdir(dir, { withFileTypes: true })
-  for (const e of entries) {
-    const relPath = rel ? `${rel}/${e.name}` : e.name
-    if (relPath === outputDir) continue
-    if (e.isDirectory()) {
-      if (isIgnored(relPath, exclude)) continue
-      await walk(join(dir, e.name), relPath, exclude, out, outputDir)
-    } else if (e.isFile()) {
-      if (isIgnored(relPath, exclude)) continue
-      out.push(relPath)
-    }
-  }
-}
-
-async function computeSources() {
-  const { outputDir, exclude } = await loadDiscoveryConfig()
-  const sources = []
-  await walk(process.cwd(), '', exclude, sources, outputDir)
-  return sources.sort()
-}
-
-async function hashSources(sources) {
-  const h = createHash('sha256')
-  const fileHashes = {}
-  for (const rel of sources) {
-    try {
-      const content = await readFile(join(process.cwd(), rel))
-      fileHashes[rel] = createHash('sha256').update(content).digest('hex').slice(0, 16)
-      h.update(rel)
-      h.update('\0')
-      h.update(String(content.length))
-      h.update('\0')
-      h.update(content)
-      h.update('\n')
-    } catch {}
-  }
-  return { hash: h.digest('hex'), fileHashes }
-}
-
-// Archivos cuyo cambio altera la arquitectura (configs de runtime, entry points).
-const MATERIAL_FILE_RES = [
-  /^package\.json$/,
-  /^tsconfig(\..+)?\.json$/,
-  /^jsconfig\.json$/,
-  /^(vite|webpack|rollup|next|nuxt|astro|svelte|tailwind)\.config\.[cm]?[jt]s$/,
-  /^docker-compose\.ya?ml$/,
-  /^Dockerfile$/,
-  /^index\.html$/,
-  /^src\/(main|index)\.[cm]?[jt]sx?$/
-]
-
-function isMaterialFile(rel) {
-  return MATERIAL_FILE_RES.some((re) => re.test(rel))
-}
-
-// Area = directorio de primer nivel; los archivos raiz son su propia area.
-function areaOf(rel) {
-  const i = rel.indexOf('/')
-  return i === -1 ? rel : rel.slice(0, i)
-}
-
-function computeImpact(stored, sources, fileHashes) {
-  const storedList = new Set(stored.sources || [])
-  const currentList = new Set(sources)
-  const storedFiles = stored.fileHashes || null
-  const changedAreas = new Set()
-  const materialReasons = []
-  const notes = []
-
-  for (const rel of sources) {
-    if (!storedList.has(rel)) {
-      changedAreas.add(areaOf(rel))
-      if (isMaterialFile(rel)) materialReasons.push(`archivo material nuevo: ${rel}`)
-    }
-  }
-  for (const rel of storedList) {
-    if (!currentList.has(rel)) {
-      changedAreas.add(areaOf(rel))
-      if (isMaterialFile(rel)) materialReasons.push(`archivo material eliminado: ${rel}`)
-    }
-  }
-  if (storedFiles) {
-    for (const rel of sources) {
-      if (storedFiles[rel] && storedFiles[rel] !== fileHashes[rel]) {
-        changedAreas.add(areaOf(rel))
-        if (isMaterialFile(rel)) materialReasons.push(`archivo material modificado: ${rel}`)
-      }
-    }
-  }
-
-  const storedAreas = new Set([...storedList].map(areaOf))
-  const currentAreas = new Set(sources.map(areaOf))
-  for (const a of currentAreas) if (!storedAreas.has(a)) materialReasons.push(`area raiz nueva: ${a}`)
-  for (const a of storedAreas) if (!currentAreas.has(a)) materialReasons.push(`area raiz eliminada: ${a}`)
-
-  if (!storedFiles && changedAreas.size === 0) {
-    notes.push('estado previo sin hashes por archivo: el cambio de contenido no se puede atribuir a un area')
-  }
-
-  const impact = materialReasons.length ? 'material' : changedAreas.size || notes.length ? 'minor' : 'none'
-  return { impact, changedAreas: [...changedAreas].sort(), materialReasons, notes }
-}
-
-// seed-map.json lo escribe la skill al generar: cada documento → areas de
-// primer nivel (o archivos raiz) de las que saco evidencia. Misma convencion que areaOf.
-async function readSeedMap(outputDir) {
-  try {
-    const raw = await readFile(join(outputDir, 'seed-map.json'), 'utf8')
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''))
-    if (!parsed || typeof parsed.docs !== 'object' || parsed.docs === null) return null
-    return parsed.docs
-  } catch {
-    return null
-  }
-}
-
-function affectedDocsFor(seedMap, changedAreas) {
-  if (!seedMap || !changedAreas.length) return []
-  const out = new Set()
-  for (const [doc, areas] of Object.entries(seedMap)) {
-    if (Array.isArray(areas) && areas.some((a) => changedAreas.includes(a))) out.add(doc)
-  }
-  return [...out].sort()
-}
-
-function statePath(outputDir) {
-  return join(outputDir, '.discovery-state.json')
-}
-
-async function presentDocs(outputDir) {
-  const present = []
-  for (const d of EXPECTED_DOCS) {
-    if (await exists(join(outputDir, d))) present.push(d)
-  }
-  return present
-}
-
-function flagValue(args, flag) {
-  const i = args.indexOf(flag)
-  return i >= 0 && args[i + 1] ? args[i + 1] : null
-}
-
-async function checkDiscovery() {
-  const config = await loadDiscoveryConfig()
-  const { outputDir } = config
-  const present = await presentDocs(outputDir)
-  let state, action, message, missingDocs, impact = 'none', changedAreas = [], materialReasons = [], notes = [], affectedDocs = [], seedMapPresent = false
-  if (present.length === 0) {
-    state = 'MISSING'
-    action = 'generate'
-    message = 'No technical seed documents found.'
-    missingDocs = EXPECTED_DOCS
-  } else if (present.length < EXPECTED_DOCS.length) {
-    state = 'PARTIAL'
-    action = 'complete'
-    missingDocs = EXPECTED_DOCS.filter((d) => !present.includes(d))
-    message = `Faltan ${missingDocs.length} documentos del seed.`
-  } else {
-    const sources = await computeSources()
-    const { hash, fileHashes } = await hashSources(sources)
-    let stored = null
-    const sp = statePath(outputDir)
-    if (await exists(sp)) {
-      try {
-        stored = JSON.parse((await readFile(sp, 'utf8')).replace(/^\uFEFF/, ''))
-      } catch {}
-    }
-    if (!stored?.hash) {
-      state = 'STALE'
-      impact = 'material'
-      action = 'regenerate'
-      message = 'Seed completo pero sin estado registrado — frescura desconocida.'
-    } else if (stored.hash === hash) {
-      state = 'READY'
-      action = 'continue'
-      message = 'El seed esta al dia.'
-    } else {
-      const diff = computeImpact(stored, sources, fileHashes)
-      impact = diff.impact
-      changedAreas = diff.changedAreas
-      materialReasons = diff.materialReasons
-      notes = diff.notes
-      const seedMap = await readSeedMap(outputDir)
-      seedMapPresent = seedMap !== null
-      affectedDocs = affectedDocsFor(seedMap, changedAreas)
-      state = 'STALE'
-      if (impact === 'material') {
-        action = 'regenerate'
-        message = 'El repositorio cambio en areas materiales (config/entry points/estructura).'
-      } else {
-        action = 'continue'
-        message = 'Cambios menores desde el ultimo pack; el seed sigue siendo util.'
-      }
-    }
-    missingDocs = []
-  }
-  console.log(JSON.stringify({
-    schemaVersion: 2,
-    state,
-    impact,
-    recommendedAction: action,
-    message,
-    missingDocs,
-    changedAreas,
-    materialReasons,
-    notes,
-    affectedDocs,
-    seedMapPresent,
-    config: {
-      outputDir,
-      exclude: config.exclude
-    }
-  }, null, 2))
-}
-
-async function runRepomix(flags, tmpFile) {
-  const local = await resolveBin('repomix')
-  const { exclude } = await loadDiscoveryConfig()
-  const args = []
-  if (!local) args.push('-y', 'repomix@1.18.0')
-  args.push('--output', tmpFile)
-  const include = flagValue(flags, '--include')
-  if (include) args.push('--include', include)
-  const extraIgnore = flagValue(flags, '--ignore')
-  const ignore = [...exclude, ...(extraIgnore ? extraIgnore.split(',') : [])].filter(Boolean)
-  if (ignore.length) args.push('--ignore', ignore.join(','))
-  if (flags.includes('--compress')) args.push('--compress')
-  const cmd = local || 'npx'
-  const r = spawnSync(cmd, args, { encoding: 'utf8', cwd: process.cwd(), shell: true })
-  if (r.error) {
-    console.error(`ancleto-fre: no se pudo ejecutar repomix: ${r.error.message}`)
-    process.exit(1)
-  }
-  if (r.status !== 0) {
-    console.error(`ancleto-fre: repomix fallo (exit ${r.status}):`)
-    console.error((r.stderr || r.stdout || '').trim())
-    process.exit(1)
-  }
-  return r
-}
-
-async function packDiscovery(flags) {
-  const { outputDir } = await loadDiscoveryConfig()
-  try { writeDiscoveryMap(process.cwd()) } catch {}
-  const tmpFile = join(tmpdir(), `ancleto-fre-pack-${Date.now()}.txt`)
-  await runRepomix(flags, tmpFile)
-  let content = ''
-  try { content = await readFile(tmpFile, 'utf8') } catch {}
-  const tokens = Math.round(content.length / 4)
-  const explicit = flagValue(flags, '--token-budget')
-  const budget = explicit ? Number(explicit) : null
-  if (budget && tokens > budget) {
-    console.error(`ancleto-fre: el pack supera el token-budget (${tokens} > ${budget})`)
-    process.exit(1)
-  }
-  const sources = await computeSources()
-  const { hash, fileHashes } = await hashSources(sources)
-  await mkdir(outputDir, { recursive: true })
-  await writeFile(statePath(outputDir), JSON.stringify({
-    version: 1,
-    generatedAt: new Date().toISOString(),
-    sources,
-    fileHashes,
-    hash,
-    packTokens: tokens
-  }, null, 2) + '\n')
-  console.log(`ancleto-fre: pack generado (${sources.length} archivos, ~${tokens} tokens)`)
-  console.log(`ancleto-fre: estado guardado en ${statePath(outputDir)}`)
-  console.log(`ancleto-fre: el seed lo genera la skill fre-technical-discovery a partir del pack`)
-}
-
-async function discovery(flags) {
-  if (flags.includes('--check')) {
-    await checkDiscovery()
-    return
-  }
-  if (flags.includes('--help') || flags.includes('-h')) {
-    console.log(`ancleto-fre discovery [--compress] [--include G] [--ignore G] [--token-budget N]
-  Genera el pack Repomix del repo y guarda el estado del seed.
-
-  --check           Estado del seed en JSON (READY/STALE/PARTIAL/MISSING) + config
-  --compress        Pack comprimido (tree-sitter)
-  --include <glob>  Incluir solo paths que matcheen
-  --ignore <glob>   Excluir paths (ademas de los de .ancleto-fre.rc)
-  --token-budget N  Presupuesto de tokens del pack
-
-  El seed en si lo genera la skill fre-technical-discovery a partir del pack.`)
-    return
-  }
-  await packDiscovery(flags)
+  for (const warning of result.warnings) console.warn(`ancleto-fre: ${warning}`)
+  return { written: result.written, ignored: result.ignored, updated: result.updated, warnings: result.warnings }
 }
 
 async function refreshWorkingContext(projectDir, scope = 'project') {
@@ -1901,211 +1592,6 @@ async function refreshWorkingContext(projectDir, scope = 'project') {
   } finally {
     engine.close()
   }
-}
-
-async function memoryContext(flags) {
-  const scope = flagValue(flags, '--scope') || 'project'
-  const out = flagValue(flags, '--out')
-  const dbPath = defaultMemoryDbPath()
-  if (!(await exists(dbPath))) {
-    console.error(`ancleto-fre: no hay memoria en este repo (${dbPath})`)
-    process.exit(0)
-  }
-  const engine = createMemoryEngine(dbPath)
-  try {
-    const block = engine.buildWorkingContext(scope)
-    if (block === null) {
-      if (out) await writeFile(resolve(out), '')
-      console.error(`ancleto-fre: sin reglas activas para el scope "${scope}"`)
-      return
-    }
-    if (out) {
-      await writeFile(resolve(out), block + '\n')
-      console.log(`ancleto-fre: bloque <ProjectMemoryRules> escrito en ${out}`)
-    } else {
-      console.log(block)
-    }
-  } finally {
-    engine.close()
-  }
-}
-
-async function memoryDoctorCmd(flags) {
-  const rebuild = flags.includes('--rebuild')
-  const dbPath = defaultMemoryDbPath()
-  if (!(await exists(dbPath))) {
-    console.error(`ancleto-fre: no hay memoria en este repo (${dbPath})`)
-    process.exit(0)
-  }
-  const { checks, healthy, rebuilt } = memoryDoctor(dbPath, { rebuild })
-  if (rebuilt) console.log('ancleto-fre: indice FTS5 reconstruido')
-  for (const c of checks) {
-    console.log(`  ${c.ok ? '✔' : '✖'} ${c.name}: ${c.detail}`)
-  }
-  process.exit(healthy ? 0 : 1)
-}
-
-async function memoryListCmd(flags) {
-  const dbPath = defaultMemoryDbPath()
-  if (!(await exists(dbPath))) {
-    console.error(`ancleto-fre: no hay memoria en este repo (${dbPath})`)
-    process.exit(0)
-  }
-  const type = flagValue(flags, '--type')
-  const scope = flagValue(flags, '--scope')
-  const status = flags.includes('--all') ? null : 'active'
-  if (type && type !== 'rule' && type !== 'decision') {
-    console.error(`ancleto-fre: --type invalido: ${type} (rule|decision)`)
-    process.exit(1)
-  }
-  if (scope && !['project', 'feature', 'task'].includes(scope)) {
-    console.error(`ancleto-fre: --scope invalido: ${scope} (project|feature|task)`)
-    process.exit(1)
-  }
-
-  // read-only: el engine abre la DB sin migrar y sin escribir (no toca el WAL)
-  const engine = createReadonlyMemoryEngine(dbPath)
-  let nodes
-  try {
-    nodes = engine.listNodes({ type, scope, status })
-  } catch (err) {
-    console.error(`ancleto-fre: no se pudo leer la memoria: ${err.message}`)
-    process.exit(1)
-  } finally {
-    engine.close()
-  }
-
-  if (flags.includes('--json')) {
-    console.log(JSON.stringify(nodes, null, 2))
-    return
-  }
-  if (nodes.length === 0) {
-    console.log('ancleto-fre: sin nodos para ese filtro')
-    return
-  }
-  for (const n of nodes) {
-    console.log(`  [${n.type}/${n.scope}${n.status === 'active' ? '' : '/' + n.status}] ${n.memory_key} (${n.source})`)
-    console.log(`      ${n.content}`)
-  }
-  console.log(`ancleto-fre: ${nodes.length} nodo(s)`)
-}
-
-async function memoryExport(flags) {
-  const out = flagValue(flags, '--out')
-  const dbPath = defaultMemoryDbPath()
-  if (!(await exists(dbPath))) {
-    console.error(`ancleto-fre: no hay memoria en este repo (${dbPath})`)
-    process.exit(1)
-  }
-  const engine = createMemoryEngine(dbPath)
-  try {
-    const nodes = engine.exportActive()
-    const json = JSON.stringify(nodes, null, 2)
-    if (out) {
-      await writeFile(resolve(out), json + '\n')
-      console.log(`ancleto-fre: exportados ${nodes.length} nodo(s) a ${out}`)
-    } else {
-      console.log(json)
-    }
-  } finally {
-    engine.close()
-  }
-}
-
-async function memoryImport(flags) {
-  const positional = flags.find((a) => !a.startsWith('-'))
-  if (!positional) {
-    console.error('ancleto-fre: uso: ancleto-fre memory import <archivo>')
-    process.exit(1)
-  }
-  const file = resolve(positional)
-  if (!(await exists(file))) {
-    console.error(`ancleto-fre: no existe el archivo: ${file}`)
-    process.exit(1)
-  }
-  let json
-  try {
-    json = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
-  } catch (err) {
-    console.error(`ancleto-fre: no se pudo parsear ${file} como JSON: ${err.message}`)
-    process.exit(1)
-  }
-  const dbPath = defaultMemoryDbPath()
-  const engine = createMemoryEngine(dbPath)
-  try {
-    const summary = engine.importNodes(json)
-    console.log(`ancleto-fre: import OK -> insertados:${summary.inserted} actualizados:${summary.updated} omitidos:${summary.skipped}`)
-  } finally {
-    engine.close()
-  }
-}
-
-async function memoryGc(flags) {
-  const dryRun = flags.includes('--dry-run')
-  const daysRaw = flagValue(flags, '--days')
-  let days
-  if (daysRaw !== null) {
-    days = Number(daysRaw)
-    if (!Number.isFinite(days) || days <= 0 || !Number.isInteger(days)) {
-      console.error(`ancleto-fre: --days invalido: ${daysRaw} (entero positivo)`)
-      process.exit(1)
-    }
-  }
-  const dbPath = defaultMemoryDbPath()
-  if (!(await exists(dbPath))) {
-    console.error(`ancleto-fre: no hay memoria en este repo (${dbPath})`)
-    process.exit(0)
-  }
-  const engine = createMemoryEngine(dbPath)
-  try {
-    const result = engine.gcSuperseded({ dryRun, days })
-    if (result.dryRun) {
-      console.log(`ancleto-fre: gc --dry-run (umbral ${result.days} dias) -> ${result.nodes} nodo(s), ~${result.estimated_bytes} bytes a liberar`)
-    } else {
-      console.log(`ancleto-fre: gc (umbral ${result.days} dias) -> ${result.removed} nodo(s) purgados + VACUUM + REINDEX`)
-      if (result.vacuumError) {
-        console.error(`ancleto-fre: advertencia: VACUUM/REINDEX falló: ${result.vacuumError}`)
-      }
-    }
-  } finally {
-    engine.close()
-  }
-}
-
-async function memoryCmd(args) {
-  const [sub, ...flags] = args
-  if (sub === 'context') {
-    await memoryContext(flags)
-    return
-  }
-  if (sub === 'list') {
-    await memoryListCmd(flags)
-    return
-  }
-  if (sub === 'doctor') {
-    await memoryDoctorCmd(flags)
-    return
-  }
-  if (sub === 'export') {
-    await memoryExport(flags)
-    return
-  }
-  if (sub === 'import') {
-    await memoryImport(flags)
-    return
-  }
-  if (sub === 'gc') {
-    await memoryGc(flags)
-    return
-  }
-  console.error(`ancleto-fre: subcomando de memory desconocido: ${sub || '(ninguno)'}`)
-  console.error('ancleto-fre: uso: ancleto-fre memory context [--scope X] [--out file]')
-  console.error('ancleto-fre: uso: ancleto-fre memory list [--type X] [--scope X] [--all] [--json]')
-  console.error('ancleto-fre: uso: ancleto-fre memory doctor [--rebuild]')
-  console.error('ancleto-fre: uso: ancleto-fre memory export [--out <archivo>]')
-  console.error('ancleto-fre: uso: ancleto-fre memory import <archivo>')
-  console.error('ancleto-fre: uso: ancleto-fre memory gc [--dry-run] [--days <n>]')
-  process.exit(1)
 }
 
 async function checkCommand() {
@@ -2177,6 +1663,9 @@ async function checkCommand() {
     }
   }
 
+  if (checkMachineEnvTracked(cwd)) {
+    console.log('  ⚠ .ancleto-fre/machine-env.md (trackeado en git; deberia ser un artefacto local — corre `git rm --cached .ancleto-fre/machine-env.md`)')
+  }
   console.log(`ancleto-fre: check -> ${missing} faltantes, ${orphans} huerfanos`)
   process.exit(missing > 0 ? 1 : 0)
 }
@@ -2283,6 +1772,217 @@ async function specsCheckCommand(args) {
     console.log(ok ? `ancleto-fre: ${files.length} spec(s) canonicos` : `ancleto-fre: ${findings.length} de ${files.length} spec(s) sin keywords canonicos`)
   }
   process.exit(ok ? 0 : 1)
+}
+
+const CHANGE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+function isValidChangeSlug(slug) {
+  return typeof slug === 'string'
+    && !slug.includes('..')
+    && !slug.includes('/')
+    && !slug.includes('\\')
+    && !slug.includes('\0')
+    && CHANGE_SLUG_RE.test(slug)
+}
+
+function samePath(a, b) {
+  const ra = resolve(a)
+  const rb = resolve(b)
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+async function resolveChangeDir(cwd, slug) {
+  const changesDir = join(cwd, CHANGES_ROOT, 'changes')
+  const archiveDir = join(changesDir, 'archive')
+  const matches = []
+  const active = join(changesDir, slug)
+  if (!samePath(active, archiveDir)) {
+    try {
+      if ((await stat(active)).isDirectory()) matches.push(active)
+    } catch {}
+  }
+  if (await exists(archiveDir)) {
+    const archivedName = new RegExp('^\\d{4}-\\d{2}-\\d{2}-' + escapeRegExp(slug) + '$')
+    for (const entry of await readdir(archiveDir, { withFileTypes: true })) {
+      const candidate = join(archiveDir, entry.name)
+      if (samePath(candidate, archiveDir)) continue
+      if (entry.isDirectory() && archivedName.test(entry.name)) matches.push(candidate)
+    }
+  }
+  return matches
+}
+
+async function collectDeltaCapabilities(changeDir) {
+  const specsDir = join(changeDir, 'specs')
+  const capabilities = []
+  if (!(await exists(specsDir))) return capabilities
+  for (const entry of await readdir(specsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const deltaPath = join(specsDir, entry.name, 'spec.md')
+    if (await exists(deltaPath)) capabilities.push({ capability: entry.name, deltaPath })
+  }
+  capabilities.sort((x, y) => x.capability.localeCompare(y.capability))
+  return capabilities
+}
+
+async function specsMergeCommand(args) {
+  const cwd = process.cwd()
+  const asJson = args.includes('--json')
+  const dryRun = args.includes('--dry-run')
+  const ci = args.indexOf('--change')
+  const slug = ci >= 0 ? args[ci + 1] : null
+  if (!slug || slug.startsWith('-')) {
+    console.error('ancleto-fre: uso: ancleto-fre specs merge --change <slug> [--dry-run] [--json]')
+    process.exit(1)
+  }
+  if (!isValidChangeSlug(slug)) {
+    console.error(`ancleto-fre: specs merge: slug invalido "${slug}"`)
+    process.exit(2)
+  }
+  const changesDir = join(cwd, CHANGES_ROOT, 'changes')
+  const archiveContainer = join(changesDir, 'archive')
+  if (samePath(join(changesDir, slug), archiveContainer)) {
+    const containerRel = relative(cwd, archiveContainer).replace(/\\/g, '/')
+    const reason = `el contenedor "${containerRel}" no es un change (slug: "${slug}")`
+    if (asJson) {
+      console.log(JSON.stringify({ ok: false, change: slug, dryRun, capabilities: [], operations: [], changed: false, errors: [{ capability: null, requirement: null, reason }] }, null, 2))
+    } else {
+      console.error(`ancleto-fre: specs merge: ${reason}`)
+    }
+    process.exit(2)
+  }
+  const matches = await resolveChangeDir(cwd, slug)
+  if (matches.length !== 1) {
+    const reason = matches.length === 0 ? `no existe el change "${slug}"` : `change ambiguo "${slug}": ${matches.length} coincidencias`
+    console.error(`ancleto-fre: specs merge: ${reason}`)
+    process.exit(2)
+  }
+  const changeDir = matches[0]
+  const plans = []
+  const errors = []
+  try {
+    for (const { capability, deltaPath } of await collectDeltaCapabilities(changeDir)) {
+      const target = join(cwd, CHANGES_ROOT, 'specs', capability, 'spec.md')
+      const deltaText = await readFile(deltaPath, 'utf8')
+      if (!(await exists(target))) {
+        const created = createCanonicalSpecText(deltaText, capability)
+        if (!created) {
+          errors.push({ capability, requirement: null, reason: 'canonical spec not found' })
+          continue
+        }
+        plans.push({ capability, target, output: created.output, operations: created.operations, changed: true, create: true })
+        continue
+      }
+      const merged = mergeSpecText(deltaText, await readFile(target, 'utf8'))
+      for (const error of merged.errors) errors.push({ capability, ...error })
+      plans.push({ capability, target, output: merged.output, operations: merged.operations, changed: merged.changed, create: false })
+    }
+  } catch (error) {
+    console.error(`ancleto-fre: specs merge: ${error.message}`)
+    process.exit(1)
+  }
+  const report = {
+    change: slug,
+    dryRun,
+    capabilities: plans.map((plan) => ({ capability: plan.capability, operations: plan.operations, changed: plan.changed })),
+    operations: plans.flatMap((plan) => plan.operations),
+    changed: plans.some((plan) => plan.changed),
+    errors
+  }
+  if (errors.length > 0) {
+    if (asJson) console.log(JSON.stringify({ ok: false, ...report }, null, 2))
+    else {
+      for (const error of errors) {
+        const where = error.capability || '?'
+        const req = error.requirement ? ` «${error.requirement}»` : ''
+        console.error(`ancleto-fre: specs merge: ${where}${req}: ${error.reason}`)
+      }
+      console.error('ancleto-fre: specs merge: conflicto fail-closed; no se escribio ningun spec')
+    }
+    process.exit(2)
+  }
+  if (!dryRun) {
+    try {
+      for (const plan of plans) {
+        if (!plan.changed) continue
+        if (plan.create) await mkdir(dirname(plan.target), { recursive: true })
+        await writeFile(plan.target, plan.output)
+      }
+    } catch (error) {
+      console.error(`ancleto-fre: specs merge: ${error.message}`)
+      process.exit(1)
+    }
+  }
+  if (asJson) {
+    console.log(JSON.stringify({ ok: true, ...report }, null, 2))
+    return
+  }
+  if (plans.length === 0) {
+    console.log('ancleto-fre: specs merge: el change no tiene deltas de specs')
+    return
+  }
+  for (const plan of plans) {
+    const ops = plan.operations.map((op) => op.type).join(', ') || 'sin operaciones'
+    console.log(`  ${dryRun ? '(dry-run) ' : ''}${plan.capability}: ${ops}${plan.changed ? '' : ' (sin cambios)'}`)
+  }
+  const written = dryRun ? 0 : plans.filter((plan) => plan.changed).length
+  console.log(dryRun
+    ? `ancleto-fre: specs merge: ${plans.length} capability(es); ningun archivo escrito (--dry-run)`
+    : `ancleto-fre: specs merge: ${written} de ${plans.length} spec(s) canonicos actualizados`)
+}
+
+// Read-only: computa el affected-set (dependientes incluidos) sin escribir nada.
+async function affectedCommand(args) {
+  const asTests = args.includes('--tests')
+  const asJson = args.includes('--json') || asTests
+  const ci = args.indexOf('--cwd')
+  if (ci >= 0 && ci + 1 >= args.length) {
+    console.error('ancleto-fre: uso: ancleto-fre affected [--cwd <dir>] [--json] [--tests] <archivo...>')
+    process.exit(1)
+  }
+  const cwd = ci >= 0 ? resolve(args[ci + 1]) : process.cwd()
+  const seeds = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--json') continue
+    if (a === '--tests') continue
+    if (a === '--cwd') {
+      i += 1
+      continue
+    }
+    seeds.push(a)
+  }
+  if (seeds.length === 0) {
+    console.error('ancleto-fre: uso: ancleto-fre affected [--cwd <dir>] [--json] [--tests] <archivo...>')
+    process.exit(1)
+  }
+  const { seeds: normalizedSeeds, affected, unresolved, externalCount } = computeAffectedSet({ rootDir: cwd, seeds })
+  if (asJson) {
+    const payload = { seeds: normalizedSeeds, affected, unresolved, externalCount }
+    if (asTests) payload.tests = planTestSelection({ rootDir: cwd, seeds, affected, unresolved })
+    console.log(JSON.stringify(payload, null, 2))
+    return
+  }
+  for (const f of affected) console.log(f)
+  if (externalCount > 0) {
+    console.error(`ancleto-fre: affected: ${externalCount} specifier(s) externos (no relativos; dato informativo)`)
+  }
+  if (unresolved.length > 0) {
+    console.error(`ancleto-fre: affected: ${unresolved.length} import(s) no resueltos (inconclusos)`)
+    for (const u of unresolved) console.error(`  ? ${u.file}: ${u.specifier}`)
+  }
+}
+
+async function specsCommand(args) {
+  if (args[0] === 'merge') {
+    await specsMergeCommand(args.slice(1))
+    return
+  }
+  await specsCheckCommand(args)
 }
 
 function opencodeDbPath() {
@@ -2840,7 +2540,30 @@ async function routeCmd(rest) {
 
 const [cmd, ...rest] = process.argv.slice(2)
 
-switch (cmd) {
+const SUBCOMMAND_HELP = {
+  install: 'ancleto-fre install [--project <dir>] [--agent <nombre>] [--lang <codigo>] [--exclude <globs>] [--no-mcp] [--profile <perfil>]',
+  update: 'ancleto-fre update [--project <dir>] [--agent <nombre>] [--lang <codigo>] [--exclude <globs>] [--no-mcp] [--profile <perfil>]',
+  upgrade: 'ancleto-fre upgrade [--agent <nombre>]',
+  init: 'ancleto-fre init [--agent <nombre>] [--lang <codigo>] [--exclude <globs>] [--no-mcp] [--profile <perfil>]',
+  memory: ['ancleto-fre memory <subcomando> [opciones]', ...MEMORY_USAGE].join('\n'),
+  import: 'ancleto-fre import <bundle> [--repair]',
+  export: 'ancleto-fre export [--tar <file>]',
+  mcp: 'ancleto-fre mcp',
+  specs: 'ancleto-fre specs check [--change <name>] [--json]\nancleto-fre specs merge --change <slug> [--dry-run] [--json]',
+  projects: 'ancleto-fre projects [list|scan <raiz>|prune|info|update] [--json]'
+}
+
+const wantsHelp = rest.includes('--help') || rest.includes('-h')
+const specsSub = cmd === 'specs' ? rest.find((a) => !a.startsWith('-')) : undefined
+const specsGuard = cmd !== 'specs' || specsSub === undefined || specsSub === 'merge'
+const usage = Object.hasOwn(SUBCOMMAND_HELP, cmd)
+  ? SUBCOMMAND_HELP[cmd]
+  : cmd === 'list' && rest.includes('--projects') ? SUBCOMMAND_HELP.projects : null
+const helpText = usage && wantsHelp && specsGuard ? usage : null
+
+if (helpText) {
+  console.log(helpText)
+} else switch (cmd) {
   case 'install':
   case 'update':
     await install(rest)
@@ -2852,16 +2575,19 @@ switch (cmd) {
     await initProject(rest)
     break
   case 'discovery':
-    await discovery(rest)
+    await discoveryCommand(rest, { resolveBin })
     break
   case 'memory':
-    await memoryCmd(rest)
+    await memoryCommand(rest)
     break
   case 'check':
     await checkCommand()
     break
   case 'specs':
-    await specsCheckCommand(rest)
+    await specsCommand(rest)
+    break
+  case 'affected':
+    await affectedCommand(rest)
     break
   case 'stats':
     await statsCommand(rest)

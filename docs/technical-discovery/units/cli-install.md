@@ -17,7 +17,12 @@ templates, configuración MCP, descubrimiento, memoria y comandos RE.
 ## Flujo
 
 - `init` / `install --project`: `copyTemplates` + `installAgentAssets` + `writeManifest` (.ancleto-fre.rc)
-  + `setupHostMcp`; aplica `applyModels` (modelo fijo por agente, sin tiers).
+  + `setupHostMcp`; aplica `applyModels` (modelo fijo por agente, sin tiers) y materializa
+  `.ancleto-fre/machine-env.md` (no versionado) + `.ancleto-fre/working-context.md`.
+- `specs merge --change <slug> [--dry-run] [--json]`: merge determinístico de delta specs sobre
+  `aspec/specs/**`; `mcp`/`memory` delegan en `src/cli/commands/{memory}.js`; `discovery` en
+  `src/cli/commands/discovery.js`; `affected [--json] [--tests]` lee el grafo de imports.
+- `--help`/`-h` en subcomandos que mutan estado imprime uso y sale 0 sin escribir.
 - `install` (global) sin `--project`: instala en el dir de config del host.
 - `upgrade`: re-aplica templates y skills respetando personalizaciones.
 - `export`/`import`: bundle portable sin rutas; `--repair` regenera MCP.
@@ -35,6 +40,7 @@ de agents (mapas `ANTIGRAVITY_TOOL_MAP`, `COMMANDCODE_TOOL_MAP`, `COMMANDCODE_MC
 - Instalación **aditiva y no destructiva**; manifiesto `installedPaths` acumulativo.
 - Interacción TTY: `agent → lang (→ exclude)`; sin tier ni Azure.
 - `--no-mcp` omite config MCP.
+- `check` advierte (no bloquea) si `.ancleto-fre/machine-env.md` quedó trackeado en git.
 
 ## Paths clave
 

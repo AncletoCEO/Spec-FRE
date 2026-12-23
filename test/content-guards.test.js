@@ -37,18 +37,17 @@ const CONTENT_FILES = [
 ]
 
 describe('content guards — idioma de artefactos', () => {
-  it('spec-writer escribe contenido en el idioma de la conversacion, keywords literales', () => {
+  it('spec-writer referencia la fuente unica del idioma (no redeclara el literal)', () => {
     const t = readFileSync(join(ROOT, 'agents', 'spec-writer.md'), 'utf8')
-    assert.match(t, /conversation language/)
-    assert.match(t, /MUST NOT be translated/)
-    assert.match(t, /WHEN`\/`THEN`\/`AND`/)
+    assert.match(t, /LOCKED: artifacts-language/)
+    assert.match(t, /AGENTS\.md/)
     assert.doesNotMatch(t, /All artifact content MUST be written in English/, 'no debe quedar la regla vieja')
   })
 
-  it('documenter escribe contenido en el idioma de la conversacion', () => {
+  it('documenter referencia la fuente unica del idioma (no redeclara el literal)', () => {
     const t = readFileSync(join(ROOT, 'agents', 'documenter.md'), 'utf8')
-    assert.match(t, /conversation language/)
-    assert.match(t, /MUST NOT be translated/)
+    assert.match(t, /LOCKED: artifacts-language/)
+    assert.match(t, /AGENTS\.md/)
     assert.doesNotMatch(t, /spec artifacts are written in English/, 'no debe quedar la regla vieja')
   })
 
@@ -58,8 +57,8 @@ describe('content guards — idioma de artefactos', () => {
       assert.ok(existsSync(p), `falta ${s}`)
       const t = readFileSync(p, 'utf8')
       assert.match(t, /\*\*Artifacts language\*\*/, `${s} sin linea de idioma`)
-      assert.match(t, /conversation language/, `${s} sin idioma de conversacion`)
-      assert.match(t, /MUST NOT be translated/, `${s} sin regla de keywords literales`)
+      assert.match(t, /LOCKED: artifacts-language/, `${s} no referencia la fuente unica`)
+      assert.match(t, /AGENTS\.md/, `${s} no referencia AGENTS.md`)
       assert.doesNotMatch(t, /write every artifact in English/, `${s} con la regla vieja`)
     }
   })
@@ -224,8 +223,9 @@ describe('content guards - frescura del seed al archivar (issue #17)', () => {
   it('la skill fre-archive chequea STALE y ofrece regenerar sin automatico', () => {
     const t = readFileSync(join(ROOT, 'skills', 'fre-archive', 'SKILL.md'), 'utf8')
     assert.match(t, /ancleto-fre discovery --check/)
-    assert.match(t, /Never regenerate automatically/)
-    assert.match(t, /If the user declines, continue the archive/)
+    assert.match(t, /never automatic/)
+    assert.match(t, /impact: material/)
+    assert.match(t, /impact: minor/)
   })
 
   it('el orchestrator chequea la frescura del seed antes de archivar', () => {
@@ -292,7 +292,7 @@ describe('content guards - seed: sin oferta con impact minor (Release 1)', () =>
   it('la skill archive continua sin ofrecer con impact minor', () => {
     const t = readFileSync(join(ROOT, 'skills', 'fre-archive', 'SKILL.md'), 'utf8')
     assert.match(t, /`STALE` with `impact: minor`/)
-    assert.match(t, /continue without offering/)
+    assert.match(t, /continues with a drift note/)
     assert.match(t, /`STALE` with `impact: material`/)
   })
 

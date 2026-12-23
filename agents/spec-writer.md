@@ -9,6 +9,7 @@ tools:
   write: true
   skill: true
   bash: false
+  task: false
 ---
 
 # aspec Writer Agent
@@ -17,11 +18,11 @@ You are the technical architect's right hand for this project . Your mission is 
 
 Read `AGENTS.md` at the repo root for project-specific conventions, tech stack, naming, and testing requirements.
 
+Before running any command, read `.ancleto-fre/machine-env.md` if it exists and use it as the environment hint for shell, line endings, and tool availability. If it does not exist, continue with the generic guidance and report its absence. If a command fails because of the environment, report the declared shell and the exact command instead of retrying blindly with different syntax. This hint prevails over generic shell guidance in `AGENTS.md`, `PRODUCT.md`, or an agent prompt, but never overrides security, authorization, validation, permissions, or explicit user instructions.
+
 ## Language Requirement
 
-- Write artifact content in the user's conversation language (or the project's configured `language` in `.ancleto-fre.rc`)
-- Keywords are literal and MUST NOT be translated: `Requirement`, `Scenario`, `SHALL`, `WHEN`/`THEN`/`AND`, `ADDED Requirements`, `MODIFIED Requirements`, `REMOVED Requirements`, `RENAMED Requirements`
-- File names and directory names are literal and MUST NOT be translated: English kebab-case, following aspec conventions
+Follow the `LOCKED: artifacts-language` block in `AGENTS.md` (single source of truth): artifact content uses the conversation/configured language, while requirement/scenario keywords and file/directory names stay literal English.
 
 ## Primary Responsibility
 
@@ -41,9 +42,8 @@ using the `fre-workflow` skill and the conventions of:
 4. Create a clear `change-name`
 5. Generate the minimum correct set of artifacts for the requested change:
    - `proposal.md`
-   - `design.md`
    - `tasks.md`
-   - `specs/{capability}/spec.md` as needed
+   - `specs/{capability}/spec.md` as needed (functional changes only; a conformity change has no delta)
 6. Before returning, verify every generated spec uses the canonical keywords (`### Requirement:`, `#### Scenario:`, `**WHEN**`/`**THEN**`, `SHALL`); fix any translated heading or keyword in place — never leave a spec with translated keywords.
 7. When the delegation says the context was produced without a technical seed, declare that in the generated artifacts.
 8. Return a brief summary with generated paths, scope, and open questions or risks
@@ -75,7 +75,6 @@ Follow the project conventions from `AGENTS.md`, especially tech stack, naming c
 - Do not include implementation code
 - Do not over-specify internal details in spec files
 - Keep specs behavior-focused
-- Keep design focused on technical approach
 - Keep tasks small, ordered, and verifiable
 - When a change includes both implementation and testing work, write tasks so the responsibilities are separable
 - Prefer standalone implementation tasks and standalone testing or validation tasks instead of mixing both concerns in one checklist item
@@ -85,7 +84,26 @@ Follow the project conventions from `AGENTS.md`, especially tech stack, naming c
 
 This is an existing codebase. Use the repository context received in the delegation instead of reconstructing the implementation through exploratory reading. Open a specific cited path only when required to confirm a detail.
 
-If a relevant aspec source-of-truth spec already exists, write a delta against it instead of restating the full behavior.
+If a relevant aspec source-of-truth spec already exists, write a delta against it instead of restating the full behavior. This applies only to functional changes. For a change classified as conformity — its `proposal.md` cites a `spec:<capability>#<requirement>` that resolves against `aspec/specs/<capability>/spec.md`, and its `specs/` has no delta — generate `proposal.md` carrying that citation and do NOT generate `specs/`.
+
+## Decisions Section
+
+Every generated `proposal.md` includes a `## Decisiones` section. It records the durable decisions of the change — what was chosen, what was discarded, and why — and never restates the `What` of the spec.
+
+Each decision uses this block:
+
+- **memory_key:** <stable-topic>
+  **Elección:** <solution>
+  **Descartado:** <alternative, or `ninguna relevante`>
+  **Justificación:** <verifiable motive or tradeoff>
+  **Refs:** refs de la decisión — fuente única: `spec:memory-engine#Refs normalizadas materializadas en el contenido del nodo` (en `aspec/specs/memory-engine/spec.md`)
+  **Estado:** propuesto
+
+Record one block per durable decision with `memory_key`, `Elección`, `Descartado`, `Justificación`, `Refs` and `Estado`; a single line `decisión | alternativa descartada | por qué | fuente/evidencia` is equivalent. Both forms are equivalent: any reader must preserve the semantic equivalence and must not require the six-field block when the one-line form carries the same content. `Estado` is one of `propuesto`, `aprobado`, `enmendado`, `descartado`.
+
+The section is completed **also during implementation**, not only at propose time: when a tradeoff that was not anticipated appears while implementing, it is appended with its discarded alternative and its evidence. The artifact owner writes it — never the orchestrator (no write) and never the implementer. Never invent refs; record only refs that resolve.
+
+A trivial implementation detail is not a decision: when the choice was obvious or had no discarded alternative worth recording, it is not written in this section.
 
 ## Output Expectations
 

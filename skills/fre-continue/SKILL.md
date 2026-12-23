@@ -10,7 +10,7 @@ metadata:
 
 # aspec Continue
 
-**Artifacts language**: write artifact content in the user's conversation language (or the project's configured `language` in `.ancleto-fre.rc`). Keywords (`Requirement`, `Scenario`, `SHALL`, `WHEN`/`THEN`/`AND`, `ADDED/MODIFIED/REMOVED/RENAMED Requirements`) and file/directory names are literal and MUST NOT be translated.
+**Artifacts language**: follow the `LOCKED: artifacts-language` block in `AGENTS.md` (single source of truth for artifact language and literal keywords).
 
 Continue a change by creating exactly ONE next artifact. No external binaries: state is derived by which artifact files exist.
 
@@ -25,13 +25,12 @@ Continue a change by creating exactly ONE next artifact. No external binaries: s
 Read `aspec/changes/<name>/` and check files in this fixed dependency order:
 
 1. `proposal.md` — what & why
-2. `specs/` — delta requirements (at least one `spec.md` inside; skip only if the change specifies no behavior)
-3. `design.md` — how
-4. `tasks.md` — implementation checklist
+2. `specs/` — delta requirements (at least one `spec.md` inside). A conformity change — `proposal.md` cites a `spec:<capability>#<requirement>` that resolves against `aspec/specs/<capability>/spec.md` — does NOT need a delta; a functional change without a delta does.
+3. `tasks.md` — implementation checklist
 
-The first absent item (or, for `specs/`, one with no `spec.md`) is next.
+`specs/` counts as next only when the change is functional and has no delta. A conformity change skips straight to `tasks.md`; never create a delta for it.
 
-- **All four present**: congratulate the user, show status, suggest "All artifacts created! You can now implement this change with `fre-apply` or archive it with `fre-archive`." STOP.
+- **All required artifacts present** (for a conformity change, `proposal.md` + `tasks.md`; otherwise all three): congratulate the user, show status, suggest "All artifacts created! You can now implement this change with `fre-apply` or archive it with `fre-archive`." STOP.
 - **Change directory missing**: report it and stop.
 
 ### 2. Load context files
@@ -42,20 +41,19 @@ Read every present artifact — they constrain what you write. If `context.md` e
 
 Draft the missing artifact using the same templates as `fre-propose`:
 
-- **proposal.md** (first): problem statement, proposed change, scope, risks. With Work Item context, use its title/description as the problem statement, acceptance criteria as the requirements basis, and include `## Related Work Item`: `**#{id}** — {title} ({type}) · Project: {project}`.
+- **proposal.md** (first): problem statement, proposed change, scope, risks, and `## Decisiones` — one entry per durable decision with `memory_key`, `Elección`, `Descartado`, `Justificación`, `Refs` and `Estado`, or the single-line form `decisión | alternativa descartada | por qué | fuente/evidencia`; reuse the shape defined in the Decisions section of `@spec-writer`. With Work Item context, use its title/description as the problem statement, acceptance criteria as the requirements basis, and include `## Related Work Item`: `**#{id}** — {title} ({type}) · Project: {project}`.
 - **specs/\<capability\>/spec.md**: one spec file per capability touched, with `## ADDED Requirements` / `#### Scenario:` blocks in WHEN/THEN form.
-- **design.md**: approach, architecture, validation.
 - **tasks.md**: phased `- [ ]` checklist.
 
 Verify the file exists on disk.
 
 ### 4. Show progress and stop
 
-Report which artifact was created, progress (N/4), and what is unlocked next, then: "Run `fre-continue` to create the next artifact." Create ONE artifact per invocation, then STOP.
+Report which artifact was created, progress (N/3), and what is unlocked next, then: "Run `fre-continue` to create the next artifact." Create ONE artifact per invocation, then STOP.
 
 ## Guardrails
 
-- Create ONE artifact per invocation, in order (proposal → specs → design → tasks); never skip.
+- Create ONE artifact per invocation, in order (proposal → specs → tasks); never skip a required artifact. A conformity change with a resolvable `spec:<capability>#<requirement>` citation skips `specs/` and continues with `tasks.md`.
 - Read existing artifacts before creating the next.
 - If context is unclear, ask before creating.
 - Verify the artifact exists before reporting progress.

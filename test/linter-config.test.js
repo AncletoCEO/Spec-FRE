@@ -40,7 +40,7 @@ describe('linter standard (add-standard-linter)', () => {
 
   it('package.json expone lint/test y eslint+globals como devDependencies sin runtime deps', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-    assert.equal(pkg.scripts.lint, 'eslint src/ test/')
+    assert.equal(pkg.scripts.lint, 'eslint src/ test/ scripts/')
     assert.equal(pkg.scripts.test, 'node --test "test/*.test.js"')
     assert.ok(pkg.devDependencies.eslint, 'eslint debe ser devDependency')
     assert.ok(pkg.devDependencies.globals, 'globals debe ser devDependency')

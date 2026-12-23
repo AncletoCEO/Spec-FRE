@@ -10,7 +10,7 @@ metadata:
 
 # aspec Sync
 
-**Artifacts language**: write artifact content in the user's conversation language (or the project's configured `language` in `.ancleto-fre.rc`). Keywords (`Requirement`, `Scenario`, `SHALL`, `WHEN`/`THEN`/`AND`, `ADDED/MODIFIED/REMOVED/RENAMED Requirements`) and file/directory names are literal and MUST NOT be translated.
+**Artifacts language**: follow the `LOCKED: artifacts-language` block in `AGENTS.md` (single source of truth for artifact language and literal keywords).
 
 Sync delta specs from a change to main specs.
 
@@ -55,7 +55,7 @@ Sync delta specs from a change to main specs.
 
    **RENAMED Requirements:** rename the FROM requirement to TO.
 
-   d. **Create the main spec** if the capability doesn't exist: `aspec/specs/<capability>/spec.md` with a brief Purpose (mark TBD if unknown) and the ADDED requirements.
+   d. **Create the main spec** if the capability doesn't exist: `aspec/specs/<capability>/spec.md` with a brief Purpose (mark TBD if unknown) and the ADDED requirements. In the archive flow, `ancleto-fre specs merge` performs this same `ADDED`-only creation itself.
 
 4. **Show summary**
 

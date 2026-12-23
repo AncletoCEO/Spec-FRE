@@ -1,18 +1,19 @@
 {
-  "last_updated": "2026-10-15T16:58:16.068Z",
-  "total_files": 277,
+  "last_updated": "2026-12-23T16:27:55.411Z",
+  "total_files": 336,
   "tree_summary": {
     ".ancleto": 3,
     ".github": 1,
     "agents": 11,
-    "aspec": 117,
+    "aspec": 138,
     "commands": 17,
     "docs": 15,
     "profiles": 18,
+    "scripts": 1,
     "skills": 36,
-    "src": 33,
+    "src": 46,
     "templates": 2,
-    "test": 13
+    "test": 37
   },
   "root_files": [
     ".discovery-map.json",

@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { formatTopologyBlock, MAX_TOKENS } from './engine.js'
+import { readTopologySummary } from '../discovery.js'
 
 // Invariante "memoria activa -> working-context.md": render desde el engine vivo
 // (una sola conexion, sin reabrir la DB) y persistencia del artefacto derivado.
@@ -33,14 +35,156 @@ export function resolveMemoryProjectRoot(dbPath) {
   return null
 }
 
-// Render desde el engine vivo con la raiz explicita (topologia + salida) y escritura
-// sincrona del archivo: paridad con `block + '\n'` y `''` cuando el bloque es null.
-// Retorna el path escrito o null si no hay bloque/raiz.
-export function writeWorkingContext(engine, projectRoot, scope = 'project') {
+// Escritura sincrona del bloque ya renderizado (mismo layout y salto final que
+// `writeWorkingContext`). Unico dueno del artefacto derivado; la composicion del
+// bloque vive en quien lo produce (engine vivo o topologia dia-cero).
+export function writeWorkingContextBlock(projectRoot, block) {
   if (!projectRoot) return null
-  const block = engine.buildWorkingContext(scope, undefined, projectRoot)
   const out = workingContextPath(projectRoot)
   mkdirSync(dirname(out), { recursive: true })
   writeFileSync(out, block === null ? '' : block + '\n')
   return block === null ? null : out
+}
+
+// Default del presupuesto del bloque `<ProjectMemoryRules>` cuando ni el entorno
+// ni `.ancleto-fre.rc` lo fijan. Se deriva del unico default del engine para evitar drift.
+export const DEFAULT_WORKING_CONTEXT_TOKENS = MAX_TOKENS
+const WORKING_CONTEXT_TOKENS_ENV = 'ANCLETO_FRE_WORKING_CONTEXT_TOKENS'
+
+// Lectura tolerante de `.ancleto-fre.rc`: sin archivo, JSON invalido o lectura fallida
+// devuelven null. Unica lectura de la configuracion de proyecto del modulo.
+function readMemoryConfig(projectRoot) {
+  if (!projectRoot) return null
+  let raw
+  try {
+    raw = readFileSync(join(projectRoot, '.ancleto-fre.rc'), 'utf8')
+  } catch {
+    return null
+  }
+  try {
+    return JSON.parse(raw.replace(/^\uFEFF/, ''))
+  } catch {
+    return null
+  }
+}
+
+// Conjunto critico declarado en la configuracion del proyecto: `.ancleto-fre.rc` ->
+// `memory.criticalKeys` (array de `memory_key`). Lectura tolerante: sin archivo, JSON
+// invalido, valor no-array o entradas que no son strings equivalen a la lista vacia;
+// las strings vacias se descartan. Nunca lanza y no importa la CLI (evita el ciclo).
+export function readCriticalMemoryKeys(projectRoot) {
+  const keys = readMemoryConfig(projectRoot)?.memory?.criticalKeys
+  if (!Array.isArray(keys)) return []
+  // Una lista con entradas que no son strings es invalida como conjunto: se descarta
+  // entera (comportamiento identico al vigente). Las strings vacias no son claves.
+  if (!keys.every((key) => typeof key === 'string')) return []
+  return keys.filter((key) => key.trim() !== '')
+}
+
+// Gramatica del presupuesto en `.ancleto-fre.rc`: entero JSON >= 0, o el string exacto
+// `"unlimited"`. Todo lo demas (incluido un string numerico como `"1000"`, que solo
+// el entorno admite) es invalido y resuelve al default. `0` es sin tope.
+function parseConfigMaxTokens(raw) {
+  if (raw === 'unlimited') return Infinity
+  if (typeof raw !== 'number') return null
+  if (raw === 0) return Infinity
+  return Number.isInteger(raw) && raw > 0 ? raw : null
+}
+
+// Gramatica del presupuesto en el entorno: entero no negativo como string o
+// `"unlimited"`; ambos son overrides explicitos. Todo lo demas es invalido (null).
+function parseEnvMaxTokens(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed === 'unlimited') return Infinity
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  return value === 0 ? Infinity : value
+}
+
+// Presupuesto efectivo del working-context: `ANCLETO_FRE_WORKING_CONTEXT_TOKENS` ->
+// `memory.maxTokens` de `.ancleto-fre.rc` -> default. Un entorno definido y no vacio es
+// un override explicito: si es invalido resuelve al default y NO cae a `.ancleto-fre.rc`.
+// `0`/`"unlimited"` devuelven `Infinity` (sin tope). Nunca lanza.
+export function resolveWorkingContextMaxTokens(projectRoot) {
+  const env = process.env[WORKING_CONTEXT_TOKENS_ENV]
+  if (typeof env === 'string' && env.trim() !== '') {
+    const fromEnv = parseEnvMaxTokens(env)
+    return fromEnv === null ? DEFAULT_WORKING_CONTEXT_TOKENS : fromEnv
+  }
+  const fromConfig = parseConfigMaxTokens(readMemoryConfig(projectRoot)?.memory?.maxTokens)
+  return fromConfig === null ? DEFAULT_WORKING_CONTEXT_TOKENS : fromConfig
+}
+
+// Render del bloque del working-context: desde el engine vivo si se provee, o
+// dia-cero (solo topologia) sin abrir el motor. Unico camino de render, compartido
+// por el refresh de lifecycle y `memory context`; cada consumidor decide el destino.
+// Con engine, el conjunto critico del proyecto entra como `required`: el orden y el
+// corte los sigue gobernando el comparador unico del engine.
+export function renderWorkingContextBlock(engine, projectRoot, scope = 'project') {
+  if (engine) {
+    return engine.buildWorkingContext(scope, resolveWorkingContextMaxTokens(projectRoot), projectRoot, { required: readCriticalMemoryKeys(projectRoot) })
+  }
+  return formatTopologyBlock(readTopologySummary(projectRoot))
+}
+
+// Render con la raiz explicita (topologia + reglas) y escritura sincrona del archivo:
+// paridad con `block + '\n'` y `''` cuando el bloque es null. Retorna el path escrito
+// o null si no hay bloque/raiz.
+export function writeWorkingContext(engine, projectRoot, scope = 'project') {
+  if (!projectRoot) return null
+  const block = renderWorkingContextBlock(engine, projectRoot, scope)
+  return writeWorkingContextBlock(projectRoot, block)
+}
+
+// Comparacion tolerante para decidir frescura/reescritura: normaliza CRLF, espacios
+// finales por linea y el salto final (o ausencia de contenido). No persigue diferencias
+// semanticas, solo variaciones triviales de render.
+function normalizeBlock(text) {
+  return (text === null ? '' : String(text))
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .join('\n')
+    .trim()
+}
+
+function readWorkingContextFile(projectRoot) {
+  const out = workingContextPath(projectRoot)
+  return existsSync(out) ? readFileSync(out, 'utf8') : null
+}
+
+// Estado de frescura del artefacto derivado respecto de la memoria activa (read-only).
+// - `ausente`: hay un bloque que inyectar pero el archivo no existe.
+// - `desactualizado`: el archivo existe y difiere del bloque esperado.
+// - `ok`: coincide, o no hay nada que inyectar y el archivo esta vacio/ausente.
+export function checkWorkingContextFreshness(engine, projectRoot, scope = 'project') {
+  if (!projectRoot) return { state: 'ausente', expected: null, actual: null }
+  const expected = renderWorkingContextBlock(engine, projectRoot, scope)
+  const actual = readWorkingContextFile(projectRoot)
+  if (actual === null) {
+    return { state: expected === null ? 'ok' : 'ausente', expected, actual }
+  }
+  const canonical = expected === null ? '' : expected + '\n'
+  const state = normalizeBlock(actual) === normalizeBlock(canonical) ? 'ok' : 'desactualizado'
+  return { state, expected, actual }
+}
+
+// Refresh compare-based para superficies de escritura que ya tienen un engine abierto
+// (p. ej. `ancleto-fre memory import`): reescribe el artefacto solo si el bloque renderizado
+// difiere del contenido en disco. Evita reescrituras (y la creacion de un archivo vacio)
+// cuando la escritura no altero el bloque. Devuelve el path escrito o null si no cambio.
+// El fallo de render (p. ej. una memory_key critica invalida) PROPAGA: cada caller decide
+// si es best-effort (`ancleto-fre memory import`) o si debe fallar la superficie
+// (merge/consolidate). El call path MCP no usa esta funcion: llama a
+// `writeWorkingContext` y absorbe ahi el fallo, sin propagarlo.
+// Como el render precede a toda escritura, nunca se persiste un bloque degradado.
+export function refreshWorkingContextOnWrite(engine, projectRoot, scope = 'project') {
+  if (!projectRoot) return null
+  const expected = renderWorkingContextBlock(engine, projectRoot, scope)
+  const actual = readWorkingContextFile(projectRoot)
+  const canonical = expected === null ? '' : expected + '\n'
+  if (actual === null && expected === null) return null
+  if (actual !== null && normalizeBlock(actual) === normalizeBlock(canonical)) return null
+  return writeWorkingContextBlock(projectRoot, expected)
 }
